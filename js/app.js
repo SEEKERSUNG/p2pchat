@@ -1,8 +1,10 @@
-﻿"use strict";
+"use strict";
 /* ===================== 数据层 ===================== */
 const STORE_KEY = "ipvchat_data";
 let saveWarned=false;
 let loadFailed=false;
+let pageUnloading=false; // beforeunload 中关闭 PC 时，避免 onChannelClose 再改写/渲染聊天记录
+const MAX_IMPORT_BYTES = 20*1024*1024; // 导入备份大小上限（防止超大 JSON 卡死/耗尽内存）
 /* STUN 辅助始终启用：使用国内公共 STUN 获取 srflx 反射地址，绕过 Chrome mDNS 混淆
    （mDNS 把 host 候选改写为 *.local，跨子网/公网无法解析）。srflx 不受 mDNS 影响。
    国内 STUN 仅支持 IPv4；末尾补充 Google STUN（支持 IPv6 AAAA）以在 mDNS 隐藏公网 IPv6 时
@@ -46,7 +48,16 @@ function loadStore(){
   try{
     const raw = localStorage.getItem(STORE_KEY);
     if(!raw) return defaultStore();
-    return migrateStore(JSON.parse(raw));
+    const parsed = JSON.parse(raw);
+    // 结构损坏（null/数组/缺少 identity）视为加载失败，交给引导页新建或导入，
+    // 避免带着临时身份静默进入主界面（此时 hasData 为 true 会跳过引导）。
+    if(!parsed || typeof parsed!=='object' || Array.isArray(parsed) ||
+       !parsed.identity || typeof parsed.identity!=='object' || Array.isArray(parsed.identity) ||
+       !Array.isArray(parsed.contacts)){
+      loadFailed=true;
+      return defaultStore();
+    }
+    return migrateStore(parsed);
   }catch(e){ console.warn("load fail",e); loadFailed=true; return defaultStore(); }
 }
 /* 数据迁移：顶层字段补齐 + contact 字段迁移 + 版本归一。
@@ -72,8 +83,9 @@ function migrateStore(d){
       // 导入数据/旧数据字段校验：避免非数字 ts、畸形媒体元数据进入渲染层
       if(typeof m.ts!=='number' || !isFinite(m.ts)) m.ts = Number(m.ts);
       if(typeof m.ts!=='number' || !isFinite(m.ts)) m.ts = nowTs();
-      if(m.seq!==undefined && (typeof m.seq!=='number' || !isFinite(m.seq))) delete m.seq;
+      if(m.seq!==undefined && !(Number.isSafeInteger(m.seq) && m.seq>=0)) delete m.seq;
       if(m.pending!==undefined) m.pending=!!m.pending;
+      if(m.text!==undefined && typeof m.text!=='string') m.text = m.text==null ? '' : String(m.text);
       ['file','image','video','audio'].forEach(kind=>{
         const x=m[kind];
         if(x===undefined) return;
@@ -82,7 +94,7 @@ function migrateStore(d){
         if(!isSafeTransferId(x[idKey])){ delete m[kind]; return; }
         if(typeof x.name==='string') x.name=x.name.slice(0,255);
         else x.name='';
-        if(typeof x.size!=='number' || !isFinite(x.size) || x.size<0) x.size=0;
+        if(!isMetaSize(x.size)) x.size=0;
       });
     });
     messages[k]=arr;
@@ -114,10 +126,10 @@ function migrateStore(d){
     if(c.peerReadTs!==undefined && (typeof c.peerReadTs!=='number' || !isFinite(c.peerReadTs))) delete c.peerReadTs;
     if(c.peerDeliveredTs!==undefined && (typeof c.peerDeliveredTs!=='number' || !isFinite(c.peerDeliveredTs))) delete c.peerDeliveredTs;
     // v2.7.6: 补 seq 回执字段（旧数据无 seq 回退时间戳判断）
-    if(typeof c.peerDeliveredSeq!=='number' || !isFinite(c.peerDeliveredSeq)) c.peerDeliveredSeq = -1;
-    if(typeof c.peerReadSeq!=='number' || !isFinite(c.peerReadSeq)) c.peerReadSeq = -1;
+    if(!Number.isSafeInteger(c.peerDeliveredSeq) || c.peerDeliveredSeq < -1) c.peerDeliveredSeq = -1;
+    if(!Number.isSafeInteger(c.peerReadSeq) || c.peerReadSeq < -1) c.peerReadSeq = -1;
     // 出站 seq 持久基线：清空聊天记录/导入旧备份后仍保持单调递增
-    if(typeof c.outSeqNext!=='number' || !isFinite(c.outSeqNext) || c.outSeqNext<0) c.outSeqNext = 0;
+    if(!Number.isSafeInteger(c.outSeqNext) || c.outSeqNext < 0) c.outSeqNext = 0;
     if(c.peerIps!==undefined){
       if(!Array.isArray(c.peerIps)) delete c.peerIps;
       else c.peerIps=sanitizePeerIps(c.peerIps);
@@ -137,18 +149,45 @@ function saveStore(){
   }
 }
 let _saveTimer=null;
+let _msgRenderTimer=null, _msgRenderForce=false;
+let _readRefreshPending=new Set();
 /* v2.13.6 防抖落盘：合并高频写入——接收消息/ACK/回执原本每次都全量 JSON.stringify 整个 store，
    长聊天记录下每条消息都是 O(总量) 开销。仅用于高频路径（addMessage/回执/媒体消息）；
    低频与破坏性操作（删除/导入/退出/引导/设置）仍走 saveStore 立即写。
-   beforeunload / visibilitychange(hidden) / doLogout 调 flushSave() 清 pending 并立即写，
+   beforeunload / visibilitychange(hidden) / doLogout 调 flushSave() 清 pending（有待写时才落盘），
    防抖期间页面被回收不丢最近 100ms 的消息。 */
 function saveStoreDebounced(){
   if(_saveTimer) return;
   _saveTimer=setTimeout(()=>{ _saveTimer=null; saveStore(); }, 100);
 }
 function flushSave(){
-  if(_saveTimer){ clearTimeout(_saveTimer); _saveTimer=null; }
+  // 仅在有防抖待写时才落盘：无待写说明数据已同步保存；同时避免退出账号/首次引导时
+  // 把内存里的占位 store 写回 localStorage（旧实现会让退出账号和引导态在页面隐藏/关闭时被意外持久化）
+  if(!_saveTimer) return;
+  clearTimeout(_saveTimer); _saveTimer=null;
   saveStore();
+}
+
+/* 高频消息渲染合并：短时间内的多条消息只触发一次全量重绘，避免 O(n²) 卡顿。
+   直接调用 renderMessages 的低频路径（切换联系人/清空记录等）会先取消待执行的合并任务。 */
+function scheduleRenderMessages(forceScroll){
+  _msgRenderForce = _msgRenderForce || !!forceScroll;
+  if(_msgRenderTimer) return;
+  _msgRenderTimer = setTimeout(()=>{
+    _msgRenderTimer = null;
+    const force = _msgRenderForce;
+    _msgRenderForce = false;
+    renderMessages(force);
+  }, 250);
+}
+/* 同一帧内多条回执只刷新一次 DOM，避免每条回执都遍历所有 read-tag */
+function scheduleReadStatusRefresh(cId){
+  if(cId!==currentId || _readRefreshPending.has(cId)) return;
+  _readRefreshPending.add(cId);
+  requestAnimationFrame(()=>{
+    _readRefreshPending.delete(cId);
+    if(cId===currentId) refreshMessageReadStatus(cId);
+  });
 }
 
 function randId(){ return "p"+Math.random().toString(36).slice(2,10)+Date.now().toString(36).slice(-4); }
@@ -158,7 +197,7 @@ function isSafePeerId(id){
 }
 /* 用户名/备注统一裁剪，避免超长名称撑爆列表、信令与本地存储 */
 function normalizeName(v){ return typeof v==='string' ? v.trim().slice(0,32) : ''; }
-function isMetaSize(v){ return typeof v==='number' && Number.isInteger(v) && v>=0; }
+function isMetaSize(v){ return typeof v==='number' && Number.isSafeInteger(v) && v>=0; }
 /* 媒体传输 ID（fid/iid/vid/aid）会进入 DOM id/内联属性和 Map 键，限制为安全字符 */
 function isSafeTransferId(id){ return typeof id==='string' && /^[A-Za-z0-9_-]{1,64}$/.test(id); }
 function safeMetaName(v, fallback){ return typeof v==='string' && v ? v.slice(0,255) : fallback; }
@@ -310,18 +349,24 @@ function renderMyIp(ips){
 function waitIceComplete(pc){
   return new Promise(res=>{
     if(pc.iceGatheringState==='complete') return res();
-    let done=false;
-    const finish=()=>{ if(!done){ done=true; pc.removeEventListener('icegatheringstatechange',check); res(); } };
+    let done=false, firstTimer=null, fallbackTimer=null;
+    const finish=()=>{
+      if(done) return;
+      done=true;
+      clearTimeout(firstTimer); clearTimeout(fallbackTimer);
+      pc.removeEventListener('icegatheringstatechange',check);
+      res();
+    };
     const check=()=>{ if(pc.iceGatheringState==='complete') finish(); };
     pc.addEventListener('icegatheringstatechange',check);
     // 兜底：gathering 通常很快完成，5s 后用已收集的候选继续，防止异常卡死。
     // v2.13.6：5s 到点若一个 srflx 都没收到（STUN 往返被高延迟网络拖慢，或某台 STUN 不可达拖住 gathering），
     // 再宽限 5s——直接截断会生成缺反射地址的连接码，公网直连场景必失败；宽限后无论有无 srflx 都继续。
-    setTimeout(()=>{
+    firstTimer=setTimeout(()=>{
       if(done) return;
       const hasSrflx = / typ srflx/.test((pc.localDescription && pc.localDescription.sdp) || '');
       if(hasSrflx) finish();
-      else setTimeout(finish, 5000);
+      else fallbackTimer=setTimeout(finish, 5000);
     }, 5000);
   });
 }
@@ -368,6 +413,9 @@ async function decodeSignal(s){
   const head = s[0];
   let json;
   if(head === 'z'){
+    if(typeof DecompressionStream === 'undefined'){
+      throw new Error("当前浏览器不支持解压连接码，请换用新版浏览器或让对方使用文本复制");
+    }
     const bytes = b64ToBytes(s.slice(1));
     const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
     const buf = await readStreamLimited(stream, 4*1024*1024); // 防止解压炸弹
@@ -736,6 +784,7 @@ function attemptRevive(contactId){
       // ICE 已彻底失效：清理 PC，放弃恢复
       try{ pc.close(); }catch(e){}
       revivable.delete(contactId);
+      earlyChunksByPc.delete(pc); pendingMediaMetaByPc.delete(pc);
       res(false); return;
     }
     if(st!=='connected' && st!=='completed'){
@@ -836,8 +885,9 @@ async function finalizeOffer(){
   try{
     const obj = await decodeSignal(s);
     if(pendingPC !== pc) return; // 解码期间用户取消
+    if(!obj || typeof obj!=='object' || Array.isArray(obj)) return toast("应答码无效");
     if(obj.type!=='answer') return toast("这不是应答码");
-    if(!obj.sdp) return toast("应答码无效");
+    if(!obj.sdp || typeof obj.sdp!=='object' || typeof obj.sdp.sdp!=='string' || obj.sdp.type!==obj.type) return toast("应答码无效");
     pendingPeerIps = sanitizePeerIps(obj.ips); // 暂存对端真实 IP
     await pc.setRemoteDescription(new RTCSessionDescription(obj.sdp));
     if(pendingPC !== pc) return; // 用户在等待期间点了取消，中止
@@ -868,9 +918,10 @@ async function acceptOffer(){
   let pc=null;
   try{
     const obj = await decodeSignal(s);
+    if(!obj || typeof obj!=='object' || Array.isArray(obj)) return toast("邀请码无效");
     if(obj.type!=='offer') return toast("这不是邀请码");
-    if(!obj.identity || !isSafePeerId(obj.identity.id)) return toast("邀请码缺少身份信息");
-    if(!obj.sdp) return toast("邀请码无效");
+    if(!obj.identity || typeof obj.identity!=='object' || !isSafePeerId(obj.identity.id)) return toast("邀请码缺少身份信息");
+    if(!obj.sdp || typeof obj.sdp!=='object' || typeof obj.sdp.sdp!=='string' || obj.sdp.type!==obj.type) return toast("邀请码无效");
     // 解码期间用户可能已关闭向导，不要重新创建握手 PC
     if(!document.getElementById('dlgConnect').classList.contains('show')) return;
     const peerId=obj.identity.id;
@@ -1023,11 +1074,15 @@ function onChannelMsg(channel, data){
     return;
   }
   let m; try{ m=JSON.parse(data); }catch{ return; }
+  // 丢弃 null/数组/缺 type 等畸形控制消息，避免后续 m.type 访问抛异常或误触发回执
+  if(!m || typeof m!=='object' || Array.isArray(m) || typeof m.type!=='string') return;
   if(m.type==='hello'){
     if(!m.identity || !isSafePeerId(m.identity.id)) return;
     const peerName = normalizeName(m.identity.name);
     const info=channelMap.get(channel);
     if(!info || !info.isChat) return; // hello 仅允许通过 chat 通道交换身份
+    // 已登记身份的通道不允许中途切换成其他联系人身份
+    if(info.contactId && info.contactId!==m.identity.id) return;
     // 已连接的同联系人发来 hello（改名同步）：仅更新用户名，不重走连接流程
     if(info && info.contactId && info.contactId===m.identity.id && connections.has(info.contactId)){
       const c=getContact(info.contactId);
@@ -1053,21 +1108,25 @@ function onChannelMsg(channel, data){
   if(!activeConn || activeConn.pc!==info.pc) return;
   if(m.type==='msg'){
     const conn = activeConn;
-    const seq = (typeof m.seq==='number' && isFinite(m.seq) && m.seq>=0) ? m.seq : undefined;
-    m.seq = seq; // 非有限/负数序号视为旧版无 seq 消息
+    const seq = (typeof m.seq==='number' && Number.isSafeInteger(m.seq) && m.seq>=0) ? m.seq : undefined;
+    m.seq = seq; // 非安全整数/负数序号视为旧版无 seq 消息
+    const text = typeof m.text==='string' ? m.text : (m.text==null ? '' : String(m.text));
+    const ts = (typeof m.ts==='number' && isFinite(m.ts)) ? m.ts : nowTs();
     // seq 去重：已处理过的消息只回累积 ACK，不重复 addMessage（弱网重传时）
     if(seq!==undefined){
       if(seq < conn.inSeq){
         if(conn.gotMsg){ sendAck(cId, conn.inSeq-1); return; }
-        // 本次连接首条消息低于历史基线：对端清空记录/导入旧备份导致序号回退，重建接收基线
+        // 本次连接首条消息低于历史基线：若与历史中同 seq 的消息内容完全一致，视为重传重复；
+        // 否则认为对端清空记录/导入旧备份导致序号回退，重建接收基线。
+        const hist = store.messages[cId] || [];
+        const dup = hist.some(x=>x && x.dir==='in' && x.seq===seq && x.text===text && x.ts===ts);
+        if(dup){ sendAck(cId, conn.inSeq-1); return; }
         conn.inSeq = 0;
       }
       conn.gotMsg = true;
       conn.inSeq = Math.max(conn.inSeq, seq+1);
       sendAck(cId, conn.inSeq-1);
     }
-    const text = typeof m.text==='string' ? m.text : (m.text==null ? '' : String(m.text));
-    const ts = (typeof m.ts==='number' && isFinite(m.ts)) ? m.ts : nowTs();
     addMessage(cId, 'in', text, ts, seq);
     if(cId===currentId) sendReadReceipt(cId);
   }
@@ -1085,31 +1144,49 @@ function onChannelMsg(channel, data){
   else if(m.type==='read'){
     const c = getContact(cId);
     if(c){
-      if(typeof m.seq==='number' && isFinite(m.seq)) c.peerReadSeq = Math.max(c.peerReadSeq||0, m.seq);
-      if(typeof m.ts==='number' && isFinite(m.ts)) c.peerReadTs = m.ts; // 保留时间戳用于文件/图片消息回退
-      saveStoreDebounced(); if(cId===currentId) requestAnimationFrame(()=>refreshMessageReadStatus(cId));
+      if(typeof m.seq==='number' && Number.isSafeInteger(m.seq)){
+        // 只接受已发出范围内的已读序号，防止对端伪造未来 seq 让后续消息一发出即被标为已读
+        const rs = Math.min(m.seq, activeConn.outSeq - 1);
+        if(rs >= 0){
+          const prev = (typeof c.peerReadSeq==='number' && isFinite(c.peerReadSeq)) ? c.peerReadSeq : -1;
+          c.peerReadSeq = Math.max(prev, rs);
+        }
+      }
+      if(typeof m.ts==='number' && isFinite(m.ts)){
+        // 时间戳取本机接收时刻：避免双方时钟偏差，也防止对端伪造未来时间误标后续媒体消息已读
+        const now = nowTs();
+        c.peerReadTs = Math.max((typeof c.peerReadTs==='number' && isFinite(c.peerReadTs)) ? c.peerReadTs : 0, now);
+      }
+      saveStoreDebounced(); scheduleReadStatusRefresh(cId);
     }
   }
   else if(m.type==='ack'){
-    if(typeof m.seq!=='number' || !isFinite(m.seq)) return;
-    const conn = connections.get(cId);
-    if(conn){
-      for(const [seq, p] of conn.pending){
-        if(seq <= m.seq){ clearTimeout(p.timer); conn.pending.delete(seq); }
-      }
+    if(typeof m.seq!=='number' || !Number.isSafeInteger(m.seq)) return;
+    // 只接受已发出范围内的累积确认，防止对端伪造未来 seq 让后续消息一发出即显示已送达
+    const ackSeq = Math.min(m.seq, activeConn.outSeq - 1);
+    if(ackSeq < 0) return;
+    for(const [seq, p] of activeConn.pending){
+      if(seq <= ackSeq){ clearTimeout(p.timer); activeConn.pending.delete(seq); }
     }
     const c = getContact(cId);
     if(c){
-      c.peerDeliveredSeq = Math.max(typeof c.peerDeliveredSeq==='number'?c.peerDeliveredSeq:0, m.seq);
+      const prev = (typeof c.peerDeliveredSeq==='number' && isFinite(c.peerDeliveredSeq)) ? c.peerDeliveredSeq : -1;
+      c.peerDeliveredSeq = Math.max(prev, ackSeq);
       // 不在此刷新 peerDeliveredTs：文字 ACK 的时间不能证明此前文件/图片/视频/语音已送达
-      saveStoreDebounced(); if(cId===currentId) requestAnimationFrame(()=>refreshMessageReadStatus(cId));
+      saveStoreDebounced(); scheduleReadStatusRefresh(cId);
     }
   }
   else if(m.type==='delivered'){
     if(typeof m.ts!=='number' || !isFinite(m.ts)) return;
     const c = getContact(cId);
-    if(c && (!c.peerDeliveredTs || m.ts > c.peerDeliveredTs)){
-      c.peerDeliveredTs = m.ts; saveStoreDebounced(); if(cId===currentId) requestAnimationFrame(()=>refreshMessageReadStatus(cId));
+    if(c){
+      // 与 read 一致：以本机接收时刻记录，避免时钟偏差与对端伪造未来时间
+      const now = nowTs();
+      const prev = (typeof c.peerDeliveredTs==='number' && isFinite(c.peerDeliveredTs)) ? c.peerDeliveredTs : 0;
+      if(now > prev){
+        c.peerDeliveredTs = now;
+        saveStoreDebounced(); scheduleReadStatusRefresh(cId);
+      }
     }
   }
   else if(m.type==='bye'){ appendSys(cId,"对方已断开"); peerBye.add(cId); }
@@ -1118,11 +1195,12 @@ function onChannelMsg(channel, data){
     if(conn && conn.chat){ try{ conn.chat.send(JSON.stringify({type:'pong', ts:m.ts})); }catch(e){} }
   }
   else if(m.type==='pong'){ /* 心跳回应：连接存活，无需处理 */ }
-  // 收到消息发已送达回执（msg 已通过 ACK 覆盖，此处仅对无 seq 消息和 file-meta 等发 delivered）
-  // v2.13.6：排除 bye——对端主动断开通知无需回执（旧版会对 bye 多回一条 delivered）
-  if(m.type!=='delivered' && m.type!=='read' && m.type!=='ack' && m.type!=='ping' && m.type!=='pong' && m.type!=='bye' && m.type!=='transfer-abort'){
-    // 仅非 msg 或旧版无 seq 的 msg 发 delivered（新版 msg 走 ACK）
-    if(m.type!=='msg' || typeof m.seq!=='number') sendDeliveredReceipt(cId);
+  // 仅对需要旧版送达回执的已知消息类型回复 delivered（新版文字消息走 ACK）；
+  // 未知/畸形类型不再礼貌性回执，避免被对端任意消息放大流量
+  if(m.type==='file-meta' || m.type==='file-end' || m.type==='image-meta' || m.type==='image-end' ||
+     m.type==='video-meta' || m.type==='video-end' || m.type==='audio-meta' || m.type==='audio-end' ||
+     (m.type==='msg' && typeof m.seq!=='number')){
+    sendDeliveredReceipt(cId);
   }
 }
 /* 心跳保活：周期性 ping 防止 NAT 映射超时、激活 ICE keepalive；ping/pong 不参与可靠性与
@@ -1196,6 +1274,12 @@ function finalizeChannels(chatCh, peerId, peerName){
     }
   }
   connections.set(peerId, {chat: chatCh, file: fileCh, pc, outSeq, inSeq: maxInSeq+1, pending:new Map(), gotMsg:false});
+  // 新连接建立后释放同联系人遗留的旧 revivable PC，避免被移出 Map 后仍存活泄漏
+  const oldRev = revivable.get(peerId);
+  if(oldRev && oldRev!==pc){
+    try{ oldRev.close(); }catch(e){}
+    earlyChunksByPc.delete(oldRev); pendingMediaMetaByPc.delete(oldRev);
+  }
   revivable.delete(peerId); peerBye.delete(peerId); cancelAutoRevive(peerId);
   autoReviveRetries.delete(peerId); // 连接成功，清零自动恢复重试计数
   if(pendingPC===pc) pendingPC=null;
@@ -1227,21 +1311,48 @@ function currentConnId(){ // 当前选中且已连接
   return null;
 }
 function onChannelClose(channel){
+  // beforeunload 中主动关闭 PC 会触发 close 事件；此时页面即将销毁，
+  // 不再追加“连接已断开”系统消息或写盘，避免刷新后多出一条断线记录。
+  if(pageUnloading){ channelMap.delete(channel); return; }
   const info = channelMap.get(channel); if(!info) return;
   const cId = info.contactId;
   const pc = info.pc;
   channelMap.delete(channel);
   if(!cId){ pendingMediaMetaByPc.delete(pc); earlyChunksByPc.delete(pc); return; }
   const conn = connections.get(cId);
-  if(!conn) return;
+  if(!conn){
+    earlyChunksByPc.delete(pc); pendingMediaMetaByPc.delete(pc);
+    return;
+  }
   const activeChannel = info.isChat ? conn.chat===channel : conn.file===channel;
   // 断开当前通道
   if(info.isChat && conn.chat===channel){
     conn.chat = null;
     // v2.13.5：心跳跑在 chat 通道上，chat 断即停——防半开连接（file 未断）下 interval 空转泄漏
     stopHeartbeat(conn);
+    // chat 通道是文字/回执/心跳的主通道；它断开时整条连接失效。
+    // 主动关闭残留的 file 通道，走统一断开/自动恢复流程，避免半开连接下
+    // UI 仍显示已连接、文字永久卡在离线队列且无法手动重连。
+    const fileCh = conn.file;
+    if(fileCh){
+      const fi = channelMap.get(fileCh);
+      if(fi) abortAllIncoming(cId, fi);
+      try{ fileCh.close(); }catch(e){}
+    }
+    conn.file = null;
   }
-  else if(!info.isChat && conn.file===channel) conn.file = null;
+  else if(!info.isChat && conn.file===channel){
+    conn.file = null;
+    // 仅 file 通道断开、chat 仍在且 ICE 连通时，由 offer 方重建 file 通道；
+    // 否则 UI 显示已连接但附件永久不可用，且没有可点击的重连入口。
+    if(conn.chat && conn.chat.readyState==='open' && pc && pc.iceConnectionState==='connected' &&
+       pc.localDescription && pc.localDescription.type==='offer'){
+      try{
+        const nf = pc.createDataChannel('file', {ordered:true});
+        bindChannel(nf, pc, null, null, false);
+      }catch(e){}
+    }
+  }
   // 只中止当前连接上的媒体传输；重复建连残留的旧通道关闭不影响新连接
   if(activeChannel){
     abortAllIncoming(cId, info);
@@ -1261,8 +1372,16 @@ function onChannelClose(channel){
     conn.pending.clear();
     stopHeartbeat(conn);
     connections.delete(cId);
-    // 保留底层 PC 以便尝试免交换码恢复
-    if(pc && pc.iceConnectionState!=='closed'){ revivable.set(cId, pc); }
+    // 仅当 ICE 仍可能恢复且对端未主动断开时保留底层 PC；
+    // failed/closed/bye 直接关闭释放，避免资源泄漏
+    const iceSt = pc ? pc.iceConnectionState : 'closed';
+    if(pc && iceSt!=='closed' && iceSt!=='failed' && !peerBye.has(cId)){
+      revivable.set(cId, pc);
+    }else{
+      if(pc){ try{ pc.close(); }catch(e){} }
+      revivable.delete(cId);
+    }
+    if(pc){ earlyChunksByPc.delete(pc); pendingMediaMetaByPc.delete(pc); }
     if(cId===currentId){ appendSys(cId,"连接已断开"); renderTopbar(); } // v2.13.6: 消息由 appendSys 渲染，这里只需刷新顶栏未连接状态（旧版 renderChat 双重渲染）
     renderContacts();
     if(revivable.has(cId) && !peerBye.has(cId) && !autoReviveTimers.has(cId)){
@@ -1288,7 +1407,13 @@ function scheduleAutoRevive(cId, immediate){
     if(!revivable.has(cId)) return;
     const pc = revivable.get(cId);
     const st = pc.iceConnectionState;
-    if(st==='closed' || st==='failed'){ revivable.delete(cId); return; } // ICE 已失效，放弃
+    if(st==='closed' || st==='failed'){
+      if(st==='failed'){ try{ pc.close(); }catch(e){} }
+      revivable.delete(cId);
+      earlyChunksByPc.delete(pc); pendingMediaMetaByPc.delete(pc);
+      autoReviveRetries.delete(cId);
+      return; // ICE 已失效，放弃
+    }
     if(!immediate) appendSys(cId, "↻ 正在尝试自动恢复连接…");
     const ok = await attemptRevive(cId);
     if(ok) return; // 成功，finalizeChannels 会接管（清零重试计数）
@@ -1298,9 +1423,19 @@ function scheduleAutoRevive(cId, immediate){
       autoReviveRetries.set(cId, retries);
       if(retries < 4){
         scheduleAutoRevive(cId);
-      }else if(cId===currentId){
-        appendSys(cId, "自动恢复失败，可点「⚡ 重连」手动交换连接码");
-        renderChat();
+      }else{
+        // 重试耗尽：关闭并移除存活 PC，避免继续占用网络/ICE 资源
+        const cur = revivable.get(cId);
+        if(cur){
+          try{ cur.close(); }catch(e){}
+          earlyChunksByPc.delete(cur); pendingMediaMetaByPc.delete(cur);
+        }
+        revivable.delete(cId);
+        autoReviveRetries.delete(cId);
+        if(cId===currentId){
+          appendSys(cId, "自动恢复失败，可点「⚡ 重连」手动交换连接码");
+          renderChat();
+        }
       }
     }else if(cId===currentId && !revivable.has(cId)){
       appendSys(cId, "自动恢复失败，可点「⚡ 重连」手动交换连接码");
@@ -1332,6 +1467,8 @@ async function detectPeerIp(pc, contactId){
     const active=connections.get(contactId);
     if(active && active.pc!==pc) return;
     const stats = await pc.getStats();
+    const active2=connections.get(contactId);
+    if(active2 && active2.pc!==pc) return; // getStats 期间连接已被替换
     let ip="", ctype="";
     stats.forEach(r=>{
       if(r.type==='candidate-pair' && r.selected){
@@ -1399,6 +1536,8 @@ function retransmitMsg(cId, seq){
   p.timer = setTimeout(()=>retransmitMsg(cId, seq), 3000 * Math.pow(2, p.retries));
 }
 function refreshMessageReadStatus(contactId){
+  // 防止收到回执后延迟到下一帧期间用户已切换联系人，用旧联系人的回执序号刷新新联系人的 DOM
+  if(contactId !== currentId) return;
   const c = getContact(contactId);
   if(!c) return;
   const msgs = document.getElementById('messages').querySelectorAll('.read-tag');
@@ -1434,7 +1573,7 @@ function sendMsg(){
   const cId=currentId; // 用 currentId 允许离线发送
   if(!cId) return toast("请先选择联系人");
   const conn = connections.get(cId);
-  const online = conn && conn.chat;
+  const online = conn && conn.chat && conn.chat.readyState==='open';
   // 离线：标记 pending，等连接恢复后自动发送
   if(!online){
     const ts=nowTs();
@@ -1459,7 +1598,7 @@ function addPendingMessage(contactId, dir, text, ts){
   store.messages[contactId].push({ts, dir, text, pending:true});
   const c=getContact(contactId); if(c) c.lastSeen=nowTs();
   saveStore();
-  if(contactId===currentId) renderMessages(true); // v2.13.6：自己发的离线消息强制滚到底
+  if(contactId===currentId) scheduleRenderMessages(true); // v2.13.6：自己发的离线消息强制滚到底
   renderContacts();
 }
 /* 连接建立后，自动发送所有离线期间排队的消息 */
@@ -1481,7 +1620,7 @@ function flushPendingMessages(contactId){
   }
   if(sent){
     saveStore();
-    if(contactId===currentId) renderMessages(true); // v2.13.6：批量补发后强制滚到底
+    if(contactId===currentId) scheduleRenderMessages(true); // v2.13.6：批量补发后强制滚到底
     appendSys(contactId, "↻ 已自动发送离线消息");
   }
 }
@@ -1497,14 +1636,14 @@ function addMessage(contactId, dir, text, ts, seq){
   }
   if(dir==='in' && contactId!==currentId){ store.unread[contactId]=(store.unread[contactId]||0)+1; }
   saveStoreDebounced();
-  if(contactId===currentId) renderMessages(dir==='out'); // v2.13.6：自己发的消息强制滚到底，收到的按 nearBottom
+  if(contactId===currentId) scheduleRenderMessages(dir==='out'); // v2.13.6：自己发的消息强制滚到底，收到的按 nearBottom
   renderContacts();
 }
 function appendSys(contactId, text){
   if(!store.messages[contactId]) store.messages[contactId]=[];
   store.messages[contactId].push({ts:nowTs(), dir:'sys', text});
   saveStore();
-  if(contactId===currentId) renderMessages();
+  if(contactId===currentId) scheduleRenderMessages();
 }
 
 /* ===================== 文件传输 ===================== */
@@ -1515,18 +1654,38 @@ const FILE_BUF_HIGH = 8*1024*1024;     // 背压高水位 8MB
 function backpressureWait(channel, timeoutMs){
   return new Promise((resolve, reject)=>{
     if(channel.bufferedAmount <= FILE_BUF_HIGH || channel.readyState!=='open'){ resolve(); return; }
+    const pc = (channelMap.get(channel) || {}).pc; // ICE 断线但通道尚未 close 时也要尽快失败
+    let disconnectTimer = null;
     const tm = setTimeout(()=>{ cleanup(); reject(new Error('背压超时')); }, timeoutMs);
     const onLow = ()=>{ cleanup(); resolve(); };
     const onClose = ()=>{ cleanup(); resolve(); };
+    const onIce = ()=>{
+      if(!pc) return;
+      const st = pc.iceConnectionState;
+      if(st==='connected' || st==='completed'){
+        clearTimeout(disconnectTimer); disconnectTimer=null;
+      }else if(st==='failed' || st==='closed'){
+        cleanup(); reject(new Error('连接中断'));
+      }else if(st==='disconnected'){
+        // 后台恢复时可能短暂 disconnected；给 5s 宽限，仍未恢复则判定失败，
+        // 避免对端页面关闭后要等完整背压超时（30s）才释放文件串行锁。
+        if(!disconnectTimer){
+          disconnectTimer = setTimeout(()=>{ cleanup(); reject(new Error('连接中断')); }, 5000);
+        }
+      }
+    };
     const cleanup = ()=>{
       clearTimeout(tm);
+      clearTimeout(disconnectTimer);
       channel.removeEventListener('bufferedamountlow', onLow);
       channel.removeEventListener('close', onClose);
       channel.removeEventListener('error', onClose);
+      if(pc) pc.removeEventListener('iceconnectionstatechange', onIce);
     };
     channel.addEventListener('bufferedamountlow', onLow);
     channel.addEventListener('close', onClose);
     channel.addEventListener('error', onClose);
+    if(pc){ pc.addEventListener('iceconnectionstatechange', onIce); onIce(); }
   });
 }
 /* file 通道传输串行锁：同一 file 通道上避免多个传输并发，导致分块交错（接收端 chunks 数组
@@ -1587,7 +1746,7 @@ function abortIncomingTransfer(kind, cId, info, id, notify){
   def.progress.delete(got);
   failedTransfers.add(got);
   if(notify) appendSys(cId, `⚠ ${def.label}传输已中止`);
-  if(cId===currentId) renderMessages();
+  if(cId===currentId) scheduleRenderMessages();
 }
 function abortAllIncoming(cId, info){
   if(!info) return;
@@ -1622,10 +1781,13 @@ function replayPendingMediaMeta(pc, cId, fileCh){
     for(const inf of channelMap.values()){ if(inf.pc===pc && !inf.isChat){ info=inf; break; } }
   }
   if(!info) return;
-  if(m.type==='file-meta') startReceiveFile(cId, info, m);
-  else if(m.type==='image-meta') startReceiveImage(cId, info, m);
-  else if(m.type==='video-meta') startReceiveVideo(cId, info, m);
-  else if(m.type==='audio-meta') startReceiveAudio(cId, info, m);
+  info._replayEarlyChunks=true; // 身份登记前暂存的 meta 已对应早期分块，补处理时需要合并
+  try{
+    if(m.type==='file-meta') startReceiveFile(cId, info, m);
+    else if(m.type==='image-meta') startReceiveImage(cId, info, m);
+    else if(m.type==='video-meta') startReceiveVideo(cId, info, m);
+    else if(m.type==='audio-meta') startReceiveAudio(cId, info, m);
+  }finally{ delete info._replayEarlyChunks; }
   sendDeliveredReceipt(cId); // 补发该 meta 的送达回执（原处理路径因身份未登记而提前返回）
   if(cId===currentId) sendReadReceipt(cId);
 }
@@ -1771,7 +1933,7 @@ async function sendFile(file){
       if(!buf || !buf.byteLength) break; // 文件被截断/读取异常，避免死循环
       // 背压：缓冲过高时等 bufferedamountlow 事件（带超时 + 通道关闭检测）
       if(channel.bufferedAmount > FILE_BUF_HIGH){
-        try{ await backpressureWait(channel, 30000); }catch(e){ toast("传输中断：网络拥塞超时"); break; }
+        try{ await backpressureWait(channel, 30000); }catch(e){ toast("传输中断："+(e && e.message==='背压超时' ? '网络拥塞超时' : (e && e.message || '连接异常'))); break; }
       }
       if(channel.readyState!=='open') break;
       channel.send(buf);
@@ -1788,7 +1950,7 @@ async function sendFile(file){
     else failedTransfers.delete(fid);
     release();
   }
-  if(cId===currentId) renderMessages();
+  if(cId===currentId) scheduleRenderMessages();
 }
 function startReceiveFile(cId, info, m){
   if(!info) return;
@@ -1801,13 +1963,17 @@ function startReceiveFile(cId, info, m){
   fileTransfers.set(m.fid,{received:0,size:m.size,dir:'in',contactId:cId,name});
   failedTransfers.delete(m.fid);
   addFileMessage(cId,'in',{fid:m.fid,name,size:m.size});
-  applyEarlyChunks(info, inc, transferDef('file'));
+  // 旧版对端 meta 走 chat、分块走 file 时才会出现“meta 前分块”；
+  // 新版 meta 与分块同在 file 有序流，meta 前的分块只可能是上一传输的残留，丢弃以免污染。
+  if(info.isChat || info._replayEarlyChunks) applyEarlyChunks(info, inc, transferDef('file'));
+  else earlyChunksByPc.delete(info.pc);
   if(inc.received>=inc.size) finishReceiveFile(cId, info, m.fid);
 }
 function finishReceiveFile(cId, info, fid){
   const inc=info && info.incomingFile;
   if(!inc || inc.fid!==fid) return;
   if(inc.received < inc.size){ inc.endPending=true; return; }
+  earlyChunksByPc.delete(info.pc); // 清除可能滞留在 meta 前的尾部/多余分块，避免污染下个传输
   info.incomingFile=null;
   fileTransfers.delete(fid);
   failedTransfers.delete(fid);
@@ -1889,7 +2055,7 @@ async function sendImage(file){
       const buf=await file.slice(offset, offset+FILE_CHUNK).arrayBuffer();
       if(!buf || !buf.byteLength) break;
       if(channel.bufferedAmount > FILE_BUF_HIGH){
-        try{ await backpressureWait(channel, 30000); }catch(e){ toast("传输中断：网络拥塞超时"); break; }
+        try{ await backpressureWait(channel, 30000); }catch(e){ toast("传输中断："+(e && e.message==='背压超时' ? '网络拥塞超时' : (e && e.message || '连接异常'))); break; }
       }
       if(channel.readyState!=='open') break;
       channel.send(buf);
@@ -1906,7 +2072,7 @@ async function sendImage(file){
     else failedTransfers.delete(iid);
     release();
   }
-  if(cId===currentId) renderMessages();
+  if(cId===currentId) scheduleRenderMessages();
 }
 function startReceiveImage(cId, info, m){
   if(!info) return;
@@ -1920,13 +2086,15 @@ function startReceiveImage(cId, info, m){
   imageTransfers.set(m.iid,{received:0,size:m.size,dir:'in',contactId:cId,name});
   failedTransfers.delete(m.iid);
   addImageMessage(cId,'in',{iid:m.iid,name,size:m.size});
-  applyEarlyChunks(info, inc, transferDef('image'));
+  if(info.isChat || info._replayEarlyChunks) applyEarlyChunks(info, inc, transferDef('image'));
+  else earlyChunksByPc.delete(info.pc);
   if(inc.received>=inc.size) finishReceiveImage(cId, info, m.iid);
 }
 function finishReceiveImage(cId, info, iid){
   const inc=info && info.incomingImage;
   if(!inc || inc.iid!==iid) return;
   if(inc.received < inc.size){ inc.endPending=true; return; }
+  earlyChunksByPc.delete(info.pc);
   info.incomingImage=null;
   imageTransfers.delete(iid);
   if(inc.unsafe){
@@ -2025,7 +2193,7 @@ async function sendVideo(file){
       const buf=await file.slice(offset, offset+FILE_CHUNK).arrayBuffer();
       if(!buf || !buf.byteLength) break;
       if(channel.bufferedAmount > FILE_BUF_HIGH){
-        try{ await backpressureWait(channel, 30000); }catch(e){ toast("传输中断：网络拥塞超时"); break; }
+        try{ await backpressureWait(channel, 30000); }catch(e){ toast("传输中断："+(e && e.message==='背压超时' ? '网络拥塞超时' : (e && e.message || '连接异常'))); break; }
       }
       if(channel.readyState!=='open') break;
       channel.send(buf);
@@ -2042,7 +2210,7 @@ async function sendVideo(file){
     else failedTransfers.delete(vid);
     release();
   }
-  if(cId===currentId) renderMessages();
+  if(cId===currentId) scheduleRenderMessages();
 }
 function startReceiveVideo(cId, info, m){
   if(!info) return;
@@ -2055,13 +2223,15 @@ function startReceiveVideo(cId, info, m){
   videoTransfers.set(m.vid,{received:0,size:m.size,dir:'in',contactId:cId,name});
   failedTransfers.delete(m.vid);
   addVideoMessage(cId,'in',{vid:m.vid,name,size:m.size});
-  applyEarlyChunks(info, inc, transferDef('video'));
+  if(info.isChat || info._replayEarlyChunks) applyEarlyChunks(info, inc, transferDef('video'));
+  else earlyChunksByPc.delete(info.pc);
   if(inc.received>=inc.size) finishReceiveVideo(cId, info, m.vid);
 }
 function finishReceiveVideo(cId, info, vid){
   const inc=info && info.incomingVideo;
   if(!inc || inc.vid!==vid) return;
   if(inc.received < inc.size){ inc.endPending=true; return; }
+  earlyChunksByPc.delete(info.pc);
   info.incomingVideo=null;
   videoTransfers.delete(vid);
   failedTransfers.delete(vid);
@@ -2151,7 +2321,7 @@ async function sendAudio(blob){
       const buf=await blob.slice(offset, offset+FILE_CHUNK).arrayBuffer();
       if(!buf || !buf.byteLength) break;
       if(channel.bufferedAmount > FILE_BUF_HIGH){
-        try{ await backpressureWait(channel, 30000); }catch(e){ toast("传输中断：网络拥塞超时"); break; }
+        try{ await backpressureWait(channel, 30000); }catch(e){ toast("传输中断："+(e && e.message==='背压超时' ? '网络拥塞超时' : (e && e.message || '连接异常'))); break; }
       }
       if(channel.readyState!=='open') break;
       channel.send(buf);
@@ -2168,7 +2338,7 @@ async function sendAudio(blob){
     else failedTransfers.delete(aid);
     release();
   }
-  if(cId===currentId) renderMessages();
+  if(cId===currentId) scheduleRenderMessages();
 }
 function startReceiveAudio(cId, info, m){
   if(!info) return;
@@ -2181,13 +2351,15 @@ function startReceiveAudio(cId, info, m){
   audioTransfers.set(m.aid,{received:0,size:m.size,dir:'in',contactId:cId,name});
   failedTransfers.delete(m.aid);
   addAudioMessage(cId,'in',{aid:m.aid,name,size:m.size});
-  applyEarlyChunks(info, inc, transferDef('audio'));
+  if(info.isChat || info._replayEarlyChunks) applyEarlyChunks(info, inc, transferDef('audio'));
+  else earlyChunksByPc.delete(info.pc);
   if(inc.received>=inc.size) finishReceiveAudio(cId, info, m.aid);
 }
 function finishReceiveAudio(cId, info, aid){
   const inc=info && info.incomingAudio;
   if(!inc || inc.aid!==aid) return;
   if(inc.received < inc.size){ inc.endPending=true; return; }
+  earlyChunksByPc.delete(info.pc);
   info.incomingAudio=null;
   audioTransfers.delete(aid);
   failedTransfers.delete(aid);
@@ -2230,7 +2402,8 @@ function renderAudioInto(el, a){
     body=`<div class="aud-msg aud-expired">语音已失效</div>`;
   }
   const readTag = a.dir==='out' && a.ts ? `<span class="read-tag" data-ts="${escapeHtml(a.ts)}"></span>` : '';
-  el.innerHTML=body+`<div class="img-info">${fmtTime(a.ts||nowTs())}${readTag}</div>`;
+  const state = failed ? ` · ${a.dir==='out'?'发送失败':'接收失败'}` : '';
+  el.innerHTML=body+`<div class="img-info">${fmtTime(a.ts||nowTs())}${state}${readTag}</div>`;
 }
 /* 自定义语音播放器（替代原生 <audio controls>，样式统一、可点击进度条定位） */
 const audioPlayers = new Map(); // aid -> HTMLAudioElement
@@ -2328,6 +2501,12 @@ function beginRec(stream){
   mediaRecorder.onstop = ()=>{
     recBlob = new Blob(recChunks, {type: (mediaRecorder.mimeType) || recMime || 'audio/webm'});
     if(recBlob.size < 1){ toast("录音为空"); recBlob=null; scheduleRecRelease(); return; }
+    // 过短的 WebM 缺少时长/索引，预览可能解码失败；提前拒绝比误导性“格式不支持”更清晰
+    const recDur = recStartTs ? (Date.now()-recStartTs) : 0;
+    if(recDur < 300){
+      toast("录音太短，请按住稍长一些再试");
+      recBlob=null; recStartTs=0; scheduleRecRelease(); return;
+    }
     const preview=document.getElementById('recPreview');
     if(preview.src) URL.revokeObjectURL(preview.src);
     preview.src = URL.createObjectURL(recBlob);
@@ -2396,7 +2575,8 @@ async function sendRecordedAudio(){
   const mic=document.getElementById('btnMic');
   if(!mic) return;
   const rp=document.getElementById('recPreview');
-  if(rp) rp.addEventListener('error', ()=>toast("录音回放失败，格式可能不受支持"));
+  // 清空预览 src='' 时浏览器也会触发 error；忽略无来源/已清空的错误，避免覆盖退出等成功提示
+  if(rp) rp.addEventListener('error', ()=>{ if(rp.getAttribute('src')) toast("录音回放失败，格式可能不受支持"); });
   let pressing=false;
   const down=e=>{ e.preventDefault(); pressing=true; startRecord(); };
   const up=()=>{ if(pressing){ pressing=false; stopRecord(); } };
@@ -2451,12 +2631,15 @@ function renderTopbar(){
   if(!connected && !hasMessages(currentId)) document.getElementById('messages').innerHTML=notConnHtml();
 }
 function renderMessages(forceScroll){
+  // 手动/低频渲染时取消待执行的合并渲染，避免定时器稍后覆盖当前视图
+  if(_msgRenderTimer){ clearTimeout(_msgRenderTimer); _msgRenderTimer=null; _msgRenderForce=false; }
   const box=document.getElementById('messages');
   if(!currentId){ box.innerHTML=emptyHtml(); return; }
   if(!connections.has(currentId) && !hasMessages(currentId)){ box.innerHTML=notConnHtml(); return; }
   const arr=store.messages[currentId]||[];
   // v2.13.6：记录渲染前是否接近底部——仅此时（或 forceScroll，如自己发消息/切换联系人）才自动滚到底，
   // 正在上翻查看历史时对方新消息/系统消息到达不拽走视图
+  const prevTop = box.scrollTop;
   const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
   box.innerHTML='';
   const c = getContact(currentId);
@@ -2504,7 +2687,9 @@ function renderMessages(forceScroll){
     }
     box.appendChild(el);
   }
-  if(forceScroll || nearBottom) box.scrollTop=box.scrollHeight; // v2.13.6：仅近底部或强制时跟随
+  // v2.13.6：仅近底部或强制时跟随；否则恢复渲染前的滚动位置（清空 innerHTML 会把 scrollTop 归零）
+  if(forceScroll || nearBottom) box.scrollTop=box.scrollHeight;
+  else box.scrollTop=prevTop;
   // 刷新已读回执标记
   if(currentId) refreshMessageReadStatus(currentId);
 }
@@ -2611,7 +2796,8 @@ function openSettings(){
 }
 function saveSettings(){
   const newName=normalizeName(document.getElementById('setName').value);
-  const changed = !!newName && newName!==store.identity.name;
+  if(!newName) return toast("显示名不能为空，已保留原名称");
+  const changed = newName!==store.identity.name;
   if(changed) store.identity.name=newName;
   saveStore(); renderIdentity(); closeDialog('dlgSettings'); toast("已保存");
   if(changed){ // 向所有已连接联系人同步新名字（对端收到 hello 即更新）
@@ -2656,6 +2842,8 @@ function closeAllConnections(){
   autoReviveTimers.forEach(t=>clearTimeout(t)); autoReviveTimers.clear(); autoReviveRetries.clear();
   earlyChunksByPc.clear();
   pendingMediaMetaByPc.clear();
+  if(_msgRenderTimer){ clearTimeout(_msgRenderTimer); _msgRenderTimer=null; _msgRenderForce=false; }
+  _readRefreshPending.clear();
   fileTransfers.clear(); imageTransfers.clear(); videoTransfers.clear(); audioTransfers.clear(); failedTransfers.clear();
   stopAllAudioPlayers(); revokeAllUrls();
   try{ closeScanner(); }catch(e){} // 释放可能仍在运行的摄像头
@@ -2707,6 +2895,10 @@ function importJSON(){ document.getElementById('fileInput').click(); }
 document.getElementById('fileInput').addEventListener('change', e=>{
   try{
     const f=e.target.files[0]; if(!f) return;
+    if(f.size > MAX_IMPORT_BYTES){
+      e.target.value='';
+      return toast("备份文件过大（超过 20MB），请确认文件是否正确");
+    }
     const r=new FileReader();
     r.onload=()=>{
       try{
@@ -2789,6 +2981,7 @@ function confirmExit(yes){
   else { try{ history.pushState({p2pchat:'root'},''); }catch(e){} } // 取消：重新拦截下次返回
 }
 window.addEventListener('beforeunload', ()=>{
+  pageUnloading=true; // 先置位再关 PC，避免 close 事件在卸载流程中追加/持久化系统消息
   flushSave(); // v2.13.6: 页面卸载前落盘防抖 pending（setTimeout 在 unload 中不执行）
   channelMap.forEach(i=>{try{i.pc.close();}catch(e){}});
   if(recReleaseTimer) clearTimeout(recReleaseTimer);
