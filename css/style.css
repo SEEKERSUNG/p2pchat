@@ -1,4 +1,4 @@
-﻿:root{
+:root{
     --bg:#0f1115; --panel:#171a21; --panel2:#1e222b; --line:#2a2f3a;
     --txt:#e6e8ee; --mut:#8b93a7; --acc:#4c8dff; --acc2:#2f6fe0;
     --ok:#37d27a; --warn:#f0a93b; --err:#ef5454;
@@ -177,7 +177,7 @@
 
   /* 二维码（v2.9.0） */
   .qr-box{display:flex;justify-content:center;padding:12px;background:#fff;border-radius:10px;margin:8px 0}
-  .qr-canvas{width:280px;height:280px;cursor:zoom-in;image-rendering:pixelated}
+  .qr-canvas{width:min(78vw,320px);height:auto;aspect-ratio:1/1;cursor:zoom-in;image-rendering:pixelated}
   .qr-large{max-width:88vw;max-height:58vh;width:auto;height:auto;image-rendering:pixelated}
   .qr-large-modal{max-width:94vw}
   .scan-box{position:relative;background:#000;border-radius:10px;overflow:hidden;margin:8px 0}
@@ -187,7 +187,7 @@
   @keyframes scanline{0%{top:0}50%{top:100%}100%{top:0}}
   .scan-status{padding:8px;text-align:center;color:var(--mut);font-size:12px;background:#000}
   @media (max-width:680px){
-    .qr-canvas{width:240px;height:240px}
+    .qr-canvas{width:min(78vw,280px)}
   }
 
   /* 图片查看器（页内放大缩放，v2.12.1） */

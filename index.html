@@ -11,7 +11,7 @@
   <!-- 侧栏 -->
   <aside id="sidebar">
     <div class="side-head">
-      <h1>🌍 P2PChat<a class="gh-link" href="https://github.com/SEEKERSUNG/P2PChat" target="_blank" rel="noopener" title="GitHub 源码仓库">GitHub ↗</a><span class="ver">v2.13.11</span></h1>
+      <h1>🌍 P2PChat<a class="gh-link" href="https://github.com/SEEKERSUNG/P2PChat" target="_blank" rel="noopener" title="GitHub 源码仓库">GitHub ↗</a><span class="ver">v2.13.12</span></h1>
       <div class="me">我：<b id="myName">—</b> <span class="pill" id="myId">—</span></div>
       <div class="toolbar">
         <button onclick="startInvite()">➕ 新建连接</button>
@@ -176,7 +176,7 @@
 <div class="overlay" id="dlgQr">
   <div class="modal">
     <h2 id="qrTitle">二维码</h2>
-    <div class="desc">对方可用 P2PChat「扫描二维码」识别，也可截图/保存后发送。点击二维码可放大。</div>
+    <div class="desc">对方可用 P2PChat「相机扫码」识别，也可截图/保存后发送。点击二维码可放大；识别困难时请调高屏幕亮度并保持稳定。</div>
     <div id="qrCanvasBox" class="qr-box"></div>
     <div class="actions">
       <button onclick="closeDialog('dlgQr')">关闭</button>
@@ -205,7 +205,7 @@
 <div class="overlay" id="dlgScan">
   <div class="modal">
     <h2>相机扫码</h2>
-    <div class="desc">将二维码对准摄像头自动识别。</div>
+    <div class="desc">将二维码放入取景框，保持稳定即可自动识别；识别困难时可点击放大二维码或改用上传图片。</div>
     <div class="scan-box">
       <video id="scanVideo" class="scan-video" muted playsinline></video>
       <div class="scan-frame"></div>
@@ -249,6 +249,6 @@
 <div class="toast" id="toast"></div>
 <script src="lib/qrcode-generator.js"></script>
 <script src="lib/jsQR.min.js"></script>
-<script src="js/app.js?v=2.13.11"></script>
+<script src="js/app.js?v=2.13.12"></script>
 </body>
 </html>

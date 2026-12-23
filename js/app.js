@@ -371,9 +371,98 @@ function waitIceComplete(pc){
   });
 }
 
-/* 连接码压缩：用 CompressionStream(deflate-raw) 压缩 JSON，base64 后加 'z' 前缀。
-   SDP 高度重复，deflate 可缩短约 60%。旧浏览器无 CompressionStream 时回退原 base64 + 'b' 前缀。
-   decodeSignal 兼容三种：'z'=压缩、'b'=新未压缩、无前缀=旧版连接码。 */
+/* 连接码压缩：用 CompressionStream(deflate-raw) 压缩 JSON，再以 Base44 编码并加 'Q' 前缀。
+   Base44 字符集完全落在二维码 Alphanumeric 模式（仅大写字母/数字/少量符号），
+   QR 容量利用率比 base64 的 Byte 模式高约 25%；SDP 预先去掉无用的 TCP host 候选与
+   可省略的 candidate 扩展属性，连接码/二维码显著缩小。
+   decodeSignal 兼容：'Q'=压缩+Base44、'z'=旧版压缩+base64、'b'=未压缩、无前缀=旧版连接码。 */
+const BASE44_CHARS = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ$%*+-./:';
+const BASE44_INDEX = (()=>{
+  const m = new Int16Array(128).fill(-1);
+  for(let i=0;i<BASE44_CHARS.length;i++) m[BASE44_CHARS.charCodeAt(i)] = i;
+  return m;
+})();
+function bytesToBase44(bytes){
+  let out = '';
+  for(let i=0;i<bytes.length;i+=2){
+    if(i+1 < bytes.length){
+      const v = bytes[i]*256 + bytes[i+1];
+      out += BASE44_CHARS[v%44] + BASE44_CHARS[Math.floor(v/44)%44] + BASE44_CHARS[Math.floor(v/1936)];
+    }else{
+      const v = bytes[i];
+      out += BASE44_CHARS[v%44] + BASE44_CHARS[Math.floor(v/44)];
+    }
+  }
+  return out;
+}
+function base44ToBytes(s){
+  if(!s || s.length%3===1) throw new Error("连接码格式无效");
+  const out = new Uint8Array(Math.floor(s.length/3)*2 + (s.length%3===2?1:0));
+  let oi = 0;
+  const val = ch => {
+    const c = ch.charCodeAt(0);
+    return c < 128 ? BASE44_INDEX[c] : -1;
+  };
+  for(let i=0;i<s.length;){
+    const rem = s.length - i;
+    if(rem >= 3){
+      const c0=val(s[i]), c1=val(s[i+1]), c2=val(s[i+2]);
+      if(c0<0 || c1<0 || c2<0) throw new Error("连接码格式无效");
+      const v = c0 + c1*44 + c2*1936;
+      if(v > 65535) throw new Error("连接码格式无效");
+      out[oi++] = v >> 8; out[oi++] = v & 255;
+      i += 3;
+    }else{
+      const c0=val(s[i]), c1=val(s[i+1]);
+      if(c0<0 || c1<0) throw new Error("连接码格式无效");
+      const v = c0 + c1*44;
+      if(v > 255) throw new Error("连接码格式无效");
+      out[oi++] = v;
+      i += 2;
+    }
+  }
+  return out;
+}
+/* SDP 精简：移除无用的 TCP host 候选（双方均 active，无 passive 对端可连）与
+   Chrome 扩展属性 generation/network-id/network-cost；Chrome/Firefox 均接受精简后的 SDP。 */
+function minifySignalSdp(sdp){
+  return String(sdp || '').split(/\r?\n/).map(line=>{
+    // 非 trickle 建连不需要这些可选行；去掉可进一步降低二维码密度
+    if(line==='a=extmap-allow-mixed' || line==='a=msid-semantic: WMS' || line==='a=ice-options:trickle') return null;
+    if(!line.startsWith('a=candidate:')) return line;
+    if(line.includes(' tcp ')) return null;
+    return line.replace(/ (generation|network-id|network-cost) \d+/g, '');
+  }).filter(line=>line!==null).join('\r\n');
+}
+function extractIpsFromSdp(sdp){
+  const out=[];
+  String(sdp || '').split(/\r?\n/).forEach(line=>{
+    if(!line.startsWith('a=candidate:')) return;
+    const addr=line.split(' ')[4];
+    if(isRealIp(addr) && !out.includes(addr)) out.push(addr);
+  });
+  return out.slice(0,16);
+}
+function packSignal(obj){
+  const sdp = obj && obj.sdp ? (typeof obj.sdp==='string' ? obj.sdp : (obj.sdp.sdp || '')) : '';
+  const id = (obj && obj.identity) || {};
+  // 不再冗余传 ips：对端可从精简 SDP 的候选地址还原（省去数十字节，降低二维码密度）
+  return { t: obj && obj.type, s: minifySignalSdp(sdp), i: [id.id || '', id.name || ''] };
+}
+function unpackSignal(d){
+  if(!d || typeof d!=='object' || Array.isArray(d)) return d;
+  if(d.type && d.sdp) return d; // 旧格式（完整字段）
+  if(typeof d.t==='string' && typeof d.s==='string'){
+    const id = Array.isArray(d.i) ? d.i : [d.i && d.i.id, d.i && d.i.name];
+    return {
+      type: d.t,
+      sdp: { type: d.t, sdp: d.s },
+      identity: { id: id[0] || '', name: id[1] || '' },
+      ips: Array.isArray(d.p) ? d.p : extractIpsFromSdp(d.s)
+    };
+  }
+  return d;
+}
 function bytesToB64(bytes){
   let bin='';
   for(let i=0;i<bytes.length;i++) bin += String.fromCharCode(bytes[i]);
@@ -396,23 +485,32 @@ function b64ToUtf8(b64){
   return new TextDecoder().decode(bytes);
 }
 async function encodeSignal(obj){
-  const json = JSON.stringify(obj);
+  const json = JSON.stringify(packSignal(obj));
   if(typeof CompressionStream !== 'undefined'){
     try{
       const input = new TextEncoder().encode(json);
       const stream = new Blob([input]).stream().pipeThrough(new CompressionStream('deflate-raw'));
       const buf = new Uint8Array(await new Response(stream).arrayBuffer());
-      return 'z' + bytesToB64(buf);
+      return 'Q' + bytesToBase44(buf);
     }catch(e){}
   }
-  return 'b' + utf8ToB64(json);
+  // 不支持压缩的旧浏览器回退旧格式 'b'，便于旧版对端仍能解码
+  return 'b' + utf8ToB64(JSON.stringify(obj));
 }
 async function decodeSignal(s){
   s = s.trim();
   if(s.length > 512*1024) throw new Error("连接码过长");
   const head = s[0];
   let json;
-  if(head === 'z'){
+  if(head === 'Q'){
+    if(typeof DecompressionStream === 'undefined'){
+      throw new Error("当前浏览器不支持解压连接码，请换用新版浏览器或让对方使用文本复制");
+    }
+    const bytes = base44ToBytes(s.slice(1));
+    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+    const buf = await readStreamLimited(stream, 4*1024*1024);
+    json = new TextDecoder().decode(buf);
+  }else if(head === 'z'){
     if(typeof DecompressionStream === 'undefined'){
       throw new Error("当前浏览器不支持解压连接码，请换用新版浏览器或让对方使用文本复制");
     }
@@ -425,7 +523,7 @@ async function decodeSignal(s){
   }else{
     json = b64ToUtf8(s); // 兼容旧版无前缀连接码
   }
-  return JSON.parse(json);
+  return unpackSignal(JSON.parse(json));
 }
 /* 限制解压后的连接码大小，避免恶意压缩数据耗尽内存 */
 async function readStreamLimited(stream, maxBytes){
@@ -460,7 +558,9 @@ function showQrCode(text, title){
   let qr;
   try{
     qr = qrcode(0, 'L'); // typeNumber=0 自动选最小版本，纠错级 L（7%）：屏幕二维码无污损，L 级模块数最少、每块最大，最易扫描
-    qr.addData(text);
+    // Base44 连接码全部落在 QR Alphanumeric 字符集内，比 Byte 模式容量利用率更高、模块更少
+    const alnum = /^[0-9A-Z$%*+\-./:]+$/.test(text);
+    qr.addData(text, alnum ? 'Alphanumeric' : 'Byte');
     qr.make();
   }catch(e){ return toast("连接码过长，无法生成二维码，请用文本复制"); }
   const canvas = qrToCanvas(qr, 8);
@@ -535,6 +635,21 @@ function shareQr(canvas, title){
 }
 /* 扫描二维码：摄像头实时识别 + 上传图片识别，成功回调 callback(text) */
 let scanStream=null, scanRAF=null, scanToken=0;
+async function openScanCamera(){
+  const media = navigator.mediaDevices;
+  const video = { facingMode:{ideal:'environment'}, width:{ideal:1920}, height:{ideal:1080} };
+  try{
+    const sc = media.getSupportedConstraints ? media.getSupportedConstraints() : null;
+    if(sc && sc.focusMode) video.advanced = [{focusMode:'continuous'}]; // 支持时请求连续对焦，减少失焦导致的扫不出
+  }catch(e){}
+  try{
+    return await media.getUserMedia({audio:false, video});
+  }catch(e){
+    if(e && ['NotAllowedError','NotFoundError','NotReadableError','SecurityError'].includes(e.name)) throw e;
+    // 某些设备不支持 advanced/focusMode 或高分辨率约束，退回基础约束重试
+    return media.getUserMedia({audio:false, video:{facingMode:{ideal:'environment'}}});
+  }
+}
 function showQrScanner(callback){
   if(typeof jsQR === 'undefined') return toast("二维码库未加载");
   const token=++scanToken;
@@ -546,17 +661,17 @@ function showQrScanner(callback){
   const status=document.getElementById('scanStatus');
   ov.classList.add('show');
   status.textContent='正在启动摄像头…';
-  if(video) video.srcObject=null;
+  if(video){ video.srcObject=null; video.muted=true; video.playsInline=true; }
   if(!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia){
     status.textContent='当前环境不支持摄像头，请改用「📁 上传二维码」按钮';
     return;
   }
-  navigator.mediaDevices.getUserMedia({video:{facingMode:'environment', width:{ideal:1280}, height:{ideal:720}}}).then(stream=>{
+  openScanCamera().then(stream=>{
     // 等待授权期间用户可能已关闭扫码弹窗：此时必须立刻释放摄像头
     if(token!==scanToken){ stream.getTracks().forEach(t=>t.stop()); return; }
     scanStream=stream; video.srcObject=stream;
     video.play().catch(()=>{});
-    status.textContent='将二维码对准摄像头…';
+    status.textContent='将二维码放入取景框，保持稳定…';
     scanLoop(video, (text)=>{ closeScanner(); callback(text); }, token);
   }).catch(e=>{
     if(token!==scanToken) return;
@@ -566,23 +681,41 @@ function showQrScanner(callback){
 function scanLoop(video, onFound, token){
   const canvas=document.createElement('canvas');
   const ctx=canvas.getContext('2d',{willReadFrequently:true});
-  const MAX=640; // 降采样上限：jsQR 解析速度与帧率平衡，帧率高→尝试次数多→命中率高
-  const tick=()=>{
+  const ROI_MAX=960, FULL_MAX=1100, MIN_INTERVAL=40;
+  let lastAttempt=0, frame=0;
+  const decode=(data,w,h,mode)=>{
+    try{ return jsQR(data,w,h,{inversionAttempts:mode}); }catch(e){ return null; }
+  };
+  const tick=(now)=>{
     if(token!==scanToken || !scanStream) return; // 已关闭或已开始新的扫码会话
-    if(video.readyState>=video.HAVE_ENOUGH_DATA && video.videoWidth){
+    if(video.readyState>=2 && video.videoWidth && video.videoHeight && (!now || now-lastAttempt>=MIN_INTERVAL)){
+      lastAttempt = now || performance.now();
       const vw=video.videoWidth, vh=video.videoHeight;
-      const scale=Math.min(1, MAX/Math.max(vw,vh));
-      const w=Math.round(vw*scale), h=Math.round(vh*scale);
-      canvas.width=w; canvas.height=h;
-      ctx.drawImage(video,0,0,w,h);
-      const img=ctx.getImageData(0,0,w,h);
       let code=null;
-      try{ code=jsQR(img.data, w, h, {inversionAttempts:'attemptBoth'}); }catch(e){}
+      // 1) 取景框中心区域按接近原始分辨率裁剪扫描：保留更多模块像素，长码二维码也能解码
+      const side=Math.min(vw,vh)*0.9;
+      const sx=Math.round((vw-side)/2), sy=Math.round((vh-side)/2);
+      const scale=Math.min(1, ROI_MAX/side);
+      const rw=Math.max(1,Math.round(side*scale)), rh=rw;
+      canvas.width=rw; canvas.height=rh;
+      ctx.drawImage(video, sx, sy, side, side, 0, 0, rw, rh);
+      let img=ctx.getImageData(0,0,rw,rh);
+      code=decode(img.data, rw, rh, frame%2 ? 'dontInvert' : 'attemptBoth');
+      // 2) 中心未命中时隔帧扫描整幅画面（高分辨率降采样），兼容二维码偏出取景框的情况
+      if(!code && frame%2===0){
+        const s=Math.min(1, FULL_MAX/Math.max(vw,vh));
+        const w=Math.max(1,Math.round(vw*s)), h=Math.max(1,Math.round(vh*s));
+        canvas.width=w; canvas.height=h;
+        ctx.drawImage(video,0,0,w,h);
+        const full=ctx.getImageData(0,0,w,h);
+        code=decode(full.data, w, h, 'attemptBoth');
+      }
+      frame++;
       if(code && code.data){ onFound(code.data); return; }
     }
     scanRAF=requestAnimationFrame(tick);
   };
-  tick();
+  scanRAF=requestAnimationFrame(tick);
 }
 /* 从图片解析二维码（多尺度尝试提升识别率：640 快扫 → 1280 细节 → 2000 高清，任一命中即返回） */
 function decodeQrImage(img){
