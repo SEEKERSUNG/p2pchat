@@ -2728,7 +2728,7 @@ function renderIdentity(){
 }
 function renderContacts(){
   const list=document.getElementById('contactList'); list.innerHTML='';
-  if(store.contacts.length===0){ list.innerHTML='<div style="padding:16px;color:var(--mut);font-size:12px;text-align:center">暂无联系人<br>点「新建连接」开始</div>'; return; }
+  if(store.contacts.length===0){ list.innerHTML='<div class="contact-empty"><div class="ce-icon">🌐</div><b>暂无联系人</b><span>点上方「新建连接」开始</span></div>'; return; }
   // 按最后联系排序
   const sorted=[...store.contacts].sort((a,b)=>(b.lastSeen||0)-(a.lastSeen||0));
   for(const c of sorted){
@@ -2736,7 +2736,9 @@ function renderContacts(){
     div.className='contact'+(c.id===currentId?' active':'');
     const last = c.lastSeen? fmtTime(c.lastSeen):'';
     const u = Math.max(0, Math.floor(Number(store.unread[c.id])||0));
-    div.innerHTML=`<span class="dot${connections.has(c.id)?' on':''}"></span>
+    const label = (c.nameSet && c.name) ? c.name : (c.peerName || c.name || '?');
+    const initial = Array.from(String(label).trim())[0] || '?';
+    div.innerHTML=`<div class="c-avatar"><span class="c-initial">${escapeHtml(initial.toUpperCase())}</span><span class="dot${connections.has(c.id)?' on':''}"></span></div>
       <div class="c-main"><div class="c-name">${contactDisplayHtml(c)}</div>
       <div class="c-ip">${c.ip?escapeHtml(c.ip):'未知 IP'}</div></div>
       <div class="c-time">${u?`<span class="badge">${u>99?'99+':u}</span>`:last}</div>`;

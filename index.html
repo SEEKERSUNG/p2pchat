@@ -3,6 +3,8 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="theme-color" content="#080c18">
+<meta name="color-scheme" content="dark">
 <title>P2PChat — IPv6/IPv4 P2P 聊天</title>
   <link rel="stylesheet" href="css/style.css">
 </head>
@@ -11,8 +13,8 @@
   <!-- 侧栏 -->
   <aside id="sidebar">
     <div class="side-head">
-      <h1>🌍 P2PChat<a class="gh-link" href="https://github.com/SEEKERSUNG/P2PChat" target="_blank" rel="noopener" title="GitHub 源码仓库">GitHub ↗</a><span class="ver">v2.13.12</span></h1>
-      <div class="me">我：<b id="myName">—</b> <span class="pill" id="myId">—</span></div>
+      <h1><span class="brand-logo">🌐</span><span class="brand-name">P2PChat</span><a class="gh-link" href="https://github.com/SEEKERSUNG/P2PChat" target="_blank" rel="noopener" title="GitHub 源码仓库">GitHub ↗</a><span class="ver">v2.13.13</span></h1>
+      <div class="me"><span class="me-avatar">👤</span><div class="me-text">我：<b id="myName">—</b></div><span class="pill" id="myId">—</span></div>
       <div class="toolbar">
         <button onclick="startInvite()">➕ 新建连接</button>
         <button class="ghost" onclick="startAccept()">📥 接受连接</button>
@@ -25,6 +27,7 @@
         <div id="myIpBox" class="mi-box">检测中…</div>
       </div>
     </div>
+    <div class="list-head">最近联系</div>
     <div id="contactList"></div>
   </aside>
 
@@ -32,7 +35,7 @@
   <main id="main">
     <div class="topbar">
       <button class="ghost sm" id="btnBack" onclick="backBtn()" style="display:none">‹</button>
-      <div>
+      <div class="chat-title">
         <div class="title" id="topTitle">未选择联系人</div>
         <div class="sub" id="topSub"></div>
       </div>
@@ -47,7 +50,7 @@
       <textarea id="inputMsg" placeholder="输入消息，Enter 发送，Shift+Enter 换行" disabled
         onkeydown="if(event.key==='Enter'&&!event.shiftKey&&!event.isComposing&&event.keyCode!==229){event.preventDefault();sendMsg()}"></textarea>
       <button class="ghost" id="btnAttach" onclick="toggleAttachMenu(event)" title="发送附件" disabled><svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M10 4v12M4 10h12"/></svg></button>
-      <button onclick="sendMsg()">发送</button>
+      <button class="send-btn" onclick="sendMsg()">发送</button>
       <div class="attach-pop" id="attachPop">
         <button onclick="pickCamera()"><span>📷</span>拍照</button>
         <button onclick="pickImage()"><span>🖼</span>图片</button>
@@ -112,10 +115,10 @@
   <div class="modal">
     <h2>欢迎使用 P2PChat 🌍</h2>
     <div class="desc">检测到本浏览器尚无账号数据，请选择开始方式：</div>
-    <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px">
-      <button onclick="onboardNew()" style="padding:14px;font-size:15px">🆕 新建账号</button>
+    <div class="onboard-choices">
+      <button class="onboard-choice" onclick="onboardNew()">🆕 新建账号</button>
       <div class="hint" style="margin:0">创建一个新身份，开始第一次连接。</div>
-      <button class="ghost" onclick="onboardImport()" style="padding:14px;font-size:15px">⬆ 导入备份（JSON）</button>
+      <button class="onboard-choice ghost" onclick="onboardImport()">⬆ 导入备份（JSON）</button>
       <div class="hint" style="margin:0">从之前导出的备份文件恢复联系人与聊天记录。</div>
     </div>
     <div class="hint" style="margin-top:14px;color:var(--warn)">⚠ 所有数据仅保存在本浏览器本地。退出账号或清空浏览器缓存前，请务必先导出备份，否则数据将丢失。</div>
@@ -249,6 +252,6 @@
 <div class="toast" id="toast"></div>
 <script src="lib/qrcode-generator.js"></script>
 <script src="lib/jsQR.min.js"></script>
-<script src="js/app.js?v=2.13.12"></script>
+<script src="js/app.js?v=2.13.13"></script>
 </body>
 </html>
