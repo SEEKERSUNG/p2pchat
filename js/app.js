@@ -139,17 +139,21 @@ function migrateStore(d){
   return d;
 }
 function saveStore(){
-  try{ localStorage.setItem(STORE_KEY, JSON.stringify(store)); }
+  try{ localStorage.setItem(STORE_KEY, JSON.stringify(store)); return true; }
   catch(e){
     console.warn("save fail",e);
     if(!saveWarned){ // 只提示一次，避免每条消息都弹 toast
       saveWarned=true;
       try{ toast("本地保存失败：存储空间可能已满，聊天记录可能丢失"); }catch(_){}
     }
+    return false;
   }
 }
 let _saveTimer=null;
 let _msgRenderTimer=null, _msgRenderForce=false;
+let _contactRenderTimer=null;
+let _msgStick=false, _msgAutoTop=-1, _msgLastScrollHeight=0;
+let _renderedCid=null, _renderedArr=null, _renderedCount=0, _renderedLast=null, _renderedDivider=false, _renderedRev=0, _msgMutationRev=0;
 let _readRefreshPending=new Set();
 /* v2.13.6 防抖落盘：合并高频写入——接收消息/ACK/回执原本每次都全量 JSON.stringify 整个 store，
    长聊天记录下每条消息都是 O(总量) 开销。仅用于高频路径（addMessage/回执/媒体消息）；
@@ -179,6 +183,82 @@ function scheduleRenderMessages(forceScroll){
     _msgRenderForce = false;
     renderMessages(force);
   }, 250);
+}
+/* 高频消息会更新联系人排序/未读/时间；与消息渲染一样合并，避免多联系人时每条消息都重建整个列表 */
+function scheduleRenderContacts(){
+  if(_contactRenderTimer) return;
+  _contactRenderTimer=setTimeout(()=>{ _contactRenderTimer=null; renderContacts(); }, 150);
+}
+function resetIncrementalMessages(){
+  _renderedCid=null; _renderedArr=null; _renderedCount=0; _renderedLast=null; _renderedDivider=false; _renderedRev=_msgMutationRev;
+}
+function createMessageEl(m){
+  const el=document.createElement('div');
+  if(m.dir==='sys'){ el.className='sys'; el.textContent=m.text; }
+  else if(m.file){
+    el.className='msg file '+(m.dir==='out'?'out':'in');
+    el.id='file-'+m.file.fid;
+    renderFileCardInto(el, {fid:m.file.fid, name:m.file.name, size:m.file.size, dir:m.dir, ts:m.ts});
+  }
+  else if(m.image){
+    el.className='msg image '+(m.dir==='out'?'out':'in');
+    el.id='img-'+m.image.iid;
+    renderImageInto(el, {iid:m.image.iid, name:m.image.name, size:m.image.size, dir:m.dir, ts:m.ts});
+  }
+  else if(m.video){
+    el.className='msg video '+(m.dir==='out'?'out':'in');
+    el.id='vid-'+m.video.vid;
+    renderVideoInto(el, {vid:m.video.vid, name:m.video.name, size:m.video.size, dir:m.dir, ts:m.ts});
+  }
+  else if(m.audio){
+    el.className='msg audio '+(m.dir==='out'?'out':'in');
+    el.id='aud-'+m.audio.aid;
+    renderAudioInto(el, {aid:m.audio.aid, name:m.audio.name, size:m.audio.size, dir:m.dir, ts:m.ts});
+  }
+  else{
+    el.className='msg '+(m.dir==='out'?'out':'in');
+    el.dataset.ts=m.ts;
+    if(typeof m.seq==='number') el.dataset.seq = m.seq;
+    const statusTag = m.pending
+      ? '<span class="read-tag pending">⏳ 未发送</span>'
+      : (m.dir==='out'?`<span class="read-tag" data-ts="${escapeHtml(m.ts)}" data-seq="${typeof m.seq==='number'?m.seq:''}"></span>`:'');
+    el.innerHTML=escapeHtml(m.text)+`<div class="t">${fmtTime(m.ts)}${statusTag}</div>`;
+  }
+  return el;
+}
+function appendMessageElements(box, arr, start, lastRead, state){
+  for(let i=start;i<arr.length;i++){
+    const m=arr[i];
+    // 在第一个新消息（对方发来、时间晚于 lastReadTs）前插入分界线
+    if(!state.dividerShown && lastRead && m.dir==='in' && !m.pending && m.ts > lastRead){
+      const div = document.createElement('div');
+      div.className = 'msg-divider';
+      div.textContent = '── 以下为新消息 ──';
+      box.appendChild(div);
+      state.dividerShown = true;
+    }
+    box.appendChild(createMessageEl(m));
+  }
+}
+/* 图片/视频加载会撑高消息区：若用户仍在底部，加载完成后继续跟随到底；
+   用户主动上翻时由 #messages 的 scroll 监听把 _msgStick 置 false，避免强行拽回。 */
+function trackMediaFollow(el){
+  if(!el) return;
+  const cid=currentId;
+  const sync=()=>{
+    if(!_msgStick || cid!==currentId || !el.isConnected) return;
+    const box=document.getElementById('messages');
+    if(!box) return;
+    box.scrollTop=box.scrollHeight;
+    _msgAutoTop=box.scrollTop;
+    _msgLastScrollHeight=box.scrollHeight;
+  };
+  const attach=(m, ev, ready)=>{
+    if(ready(m)){ requestAnimationFrame(sync); return; }
+    m.addEventListener(ev, ()=>requestAnimationFrame(sync), {once:true});
+  };
+  el.querySelectorAll('img').forEach(img=>attach(img, 'load', m=>m.complete));
+  el.querySelectorAll('video').forEach(v=>attach(v, 'loadedmetadata', m=>m.readyState>=1));
 }
 /* 同一帧内多条回执只刷新一次 DOM，避免每条回执都遍历所有 read-tag */
 function scheduleReadStatusRefresh(cId){
@@ -241,6 +321,7 @@ function isMobile(){ return window.matchMedia && window.matchMedia('(max-width:6
 /* iOS 检测（含 iPadOS：桌面版 UA + 触屏），v2.13.6 抽取共用（录像 capture 移除 / 录音禁用） */
 function isIOS(){ return /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform==='MacIntel' && navigator.maxTouchPoints>1); }
 function selectContact(id, skipLastRead){
+  resetIncrementalMessages();
   currentId=id;
   if(store.unread[id]){ store.unread[id]=0; saveStore(); }
   updateMobileView(); renderContacts(); renderChat(true); // v2.13.6：进入聊天强制滚到底
@@ -254,7 +335,7 @@ function selectContact(id, skipLastRead){
   if(id && connections.has(id)) sendReadReceipt(id); // 选中已连接联系人时发已读回执
   if(isMobile() && id){ try{ history.pushState({p2pchat:'chat'},''); }catch(e){} }
 }
-function goBack(){ currentId=null; updateMobileView(); renderContacts(); renderChat(); }
+function goBack(){ resetIncrementalMessages(); currentId=null; updateMobileView(); renderContacts(); renderChat(); }
 function backBtn(){
   // 优先 history.back() 让 popstate 统一处理并同步历史栈；
   // 但仅当栈顶确为 chat 条目时——PC 下进入聊天不 pushState，缩窗到手机后历史栈无对应项，
@@ -1105,9 +1186,12 @@ async function acceptOffer(){
   }
 }
 
+function clearIceGrace(info){
+  if(info && info.iceGraceTimer){ clearTimeout(info.iceGraceTimer); info.iceGraceTimer=null; }
+}
 function bindChannel(channel, pc, knownPeerId, knownPeerName, isChat){
   channel.binaryType='arraybuffer'; // 接收文件分块用 ArrayBuffer
-  const info={pc, contactId: knownPeerId||null, isChat: !!isChat, opened:false};
+  const info={pc, contactId: knownPeerId||null, isChat: !!isChat, opened:false, iceGraceTimer:null};
   channelMap.set(channel, info);
   channel.onopen = ()=> onChannelOpen(channel, knownPeerId, knownPeerName, !!isChat);
   channel.onmessage = e=> onChannelMsg(channel, e.data);
@@ -1115,16 +1199,32 @@ function bindChannel(channel, pc, knownPeerId, knownPeerName, isChat){
   channel.onerror = ()=> onChannelClose(channel);
   // ICE 状态监听仅 chat 通道绑定（避免 file 通道重复触发）
   if(isChat){
+    const armIceGrace = ()=>{
+      if(info.iceGraceTimer) clearTimeout(info.iceGraceTimer);
+      info.iceGraceTimer=setTimeout(()=>{
+        info.iceGraceTimer=null;
+        if(channelMap.get(channel)!==info) return;
+        const cur=pc.iceConnectionState;
+        if(cur==='connected' || cur==='completed') return;
+        // 对端页面关闭/断网时部分浏览器只发 disconnected、不再发 failed；宽限后主动收敛，
+        // 避免 UI 永久显示「已连接」且隐藏重连按钮。
+        try{ channel.close(); }catch(e){}
+        onChannelClose(channel);
+      }, 8000);
+    };
+    info.armIceGrace = armIceGrace;
     pc.oniceconnectionstatechange = ()=>{
       const st = pc.iceConnectionState;
-      if(st==='failed'){ clearConnectWatchdog(); toast("ICE 连接失败：请确认双方在同一局域网或均有公网 IP，并放行入站 UDP；STUN 已启用，若仍失败请检查网络能否访问 STUN 服务器", 7000); onChannelClose(channel); }
+      if(st==='failed'){ clearIceGrace(info); clearConnectWatchdog(); toast("ICE 连接失败：请确认双方在同一局域网或均有公网 IP，并放行入站 UDP；STUN 已启用，若仍失败请检查网络能否访问 STUN 服务器", 7000); onChannelClose(channel); }
       else if(st==='disconnected'){
         // 不立即清理：iOS 墓碑/安卓息屏恢复后常短暂进入 disconnected，底层网络未变时 ICE 可自行恢复。
-        // 主动发 ping 激活 ICE keepalive，加速恢复；若持续无法恢复最终会 failed → onChannelClose。
+        // 主动发 ping 激活 ICE keepalive；8s 宽限仍不恢复则主动收尾，避免永久卡在已连接。
         toast("连接中断，尝试恢复中...");
-        const info = channelMap.get(channel);
-        if(info && info.contactId) sendPing(info.contactId);
+        const inf = channelMap.get(channel);
+        if(inf && inf.contactId) sendPing(inf.contactId);
+        if(channelMap.get(channel)===info) armIceGrace();
       }
+      else if(st==='connected' || st==='completed'){ clearIceGrace(info); }
     };
   }
   // 免交换码恢复时通道在绑定前可能已 open（onopen 不会再触发），需手动补一次 open 流程
@@ -1448,6 +1548,7 @@ function onChannelClose(channel){
   // 不再追加“连接已断开”系统消息或写盘，避免刷新后多出一条断线记录。
   if(pageUnloading){ channelMap.delete(channel); return; }
   const info = channelMap.get(channel); if(!info) return;
+  clearIceGrace(info);
   const cId = info.contactId;
   const pc = info.pc;
   channelMap.delete(channel);
@@ -1585,7 +1686,7 @@ function cleanupPending(){
   clearConnectWatchdog();
   if(pendingPC){
     // 清理 pendingPC 上的所有通道
-    for(const [ch,info] of channelMap){ if(info.pc===pendingPC){ try{ch.close();}catch(e){} channelMap.delete(ch); } }
+    for(const [ch,info] of channelMap){ if(info.pc===pendingPC){ clearIceGrace(info); try{ch.close();}catch(e){} channelMap.delete(ch); } }
     earlyChunksByPc.delete(pendingPC);
     pendingMediaMetaByPc.delete(pendingPC);
     try{ pendingPC.close(); }catch(e){}
@@ -1753,6 +1854,7 @@ function flushPendingMessages(contactId){
   }
   if(sent){
     saveStore();
+    _msgMutationRev++; // flushPendingMessages 会改写已有消息的 pending/seq，强制下次全量刷新
     if(contactId===currentId) scheduleRenderMessages(true); // v2.13.6：批量补发后强制滚到底
     appendSys(contactId, "↻ 已自动发送离线消息");
   }
@@ -1770,7 +1872,7 @@ function addMessage(contactId, dir, text, ts, seq){
   if(dir==='in' && contactId!==currentId){ store.unread[contactId]=(store.unread[contactId]||0)+1; }
   saveStoreDebounced();
   if(contactId===currentId) scheduleRenderMessages(dir==='out'); // v2.13.6：自己发的消息强制滚到底，收到的按 nearBottom
-  renderContacts();
+  scheduleRenderContacts();
 }
 function appendSys(contactId, text){
   if(!store.messages[contactId]) store.messages[contactId]=[];
@@ -2125,8 +2227,8 @@ function addFileMessage(contactId, dir, meta){
   const c=getContact(contactId); if(c) c.lastSeen=item.ts;
   if(dir==='in' && contactId!==currentId){ store.unread[contactId]=(store.unread[contactId]||0)+1; }
   saveStoreDebounced();
-  if(contactId===currentId) renderMessages(dir==='out');
-  renderContacts();
+  if(contactId===currentId) scheduleRenderMessages(dir==='out');
+  scheduleRenderContacts();
 }
 function renderFileCardInto(el, f){
   const st=fileTransfers.get(f.fid);
@@ -2254,8 +2356,8 @@ function addImageMessage(contactId, dir, meta){
   const c=getContact(contactId); if(c) c.lastSeen=item.ts;
   if(dir==='in' && contactId!==currentId){ store.unread[contactId]=(store.unread[contactId]||0)+1; }
   saveStoreDebounced();
-  if(contactId===currentId) renderMessages(dir==='out');
-  renderContacts();
+  if(contactId===currentId) scheduleRenderMessages(dir==='out');
+  scheduleRenderContacts();
 }
 function renderImageInto(el, img){
   const url=imageUrls.get(img.iid);
@@ -2276,6 +2378,7 @@ function renderImageInto(el, img){
   const readTag = img.dir==='out' && img.ts ? `<span class="read-tag" data-ts="${escapeHtml(img.ts)}"></span>` : '';
   const state = failed ? ` · ${img.dir==='out'?'发送失败':'接收失败'}` : '';
   el.innerHTML=body+`<div class="img-info">${fmtTime(img.ts||nowTs())}${state}${readTag}</div>`;
+  trackMediaFollow(el);
 }
 function updateImageProgress(iid){
   const st=imageTransfers.get(iid); if(!st) return;
@@ -2382,8 +2485,8 @@ function addVideoMessage(contactId, dir, meta){
   const c=getContact(contactId); if(c) c.lastSeen=item.ts;
   if(dir==='in' && contactId!==currentId){ store.unread[contactId]=(store.unread[contactId]||0)+1; }
   saveStoreDebounced();
-  if(contactId===currentId) renderMessages(dir==='out');
-  renderContacts();
+  if(contactId===currentId) scheduleRenderMessages(dir==='out');
+  scheduleRenderContacts();
 }
 function renderVideoInto(el, v){
   const url=videoUrls.get(v.vid);
@@ -2404,6 +2507,7 @@ function renderVideoInto(el, v){
   const readTag = v.dir==='out' && v.ts ? `<span class="read-tag" data-ts="${escapeHtml(v.ts)}"></span>` : '';
   const state = failed ? ` · ${v.dir==='out'?'发送失败':'接收失败'}` : '';
   el.innerHTML=body+`<div class="img-info">${fmtTime(v.ts||nowTs())}${state}${readTag}</div>`;
+  trackMediaFollow(el);
 }
 function updateVideoProgress(vid){
   const st=videoTransfers.get(vid); if(!st) return;
@@ -2510,8 +2614,8 @@ function addAudioMessage(contactId, dir, meta){
   const c=getContact(contactId); if(c) c.lastSeen=item.ts;
   if(dir==='in' && contactId!==currentId){ store.unread[contactId]=(store.unread[contactId]||0)+1; }
   saveStoreDebounced();
-  if(contactId===currentId) renderMessages(dir==='out');
-  renderContacts();
+  if(contactId===currentId) scheduleRenderMessages(dir==='out');
+  scheduleRenderContacts();
 }
 function renderAudioInto(el, a){
   const url=audioUrls.get(a.aid);
@@ -2721,12 +2825,13 @@ async function sendRecordedAudio(){
 })();
 
 /* ===================== 渲染 ===================== */
-function renderAll(){ updateMobileView(); renderContacts(); renderChat(); renderIdentity(); }
+function renderAll(){ resetIncrementalMessages(); updateMobileView(); renderContacts(); renderChat(); renderIdentity(); }
 function renderIdentity(){
   document.getElementById('myName').textContent = store.identity.name;
   document.getElementById('myId').textContent = store.identity.id;
 }
 function renderContacts(){
+  if(_contactRenderTimer){ clearTimeout(_contactRenderTimer); _contactRenderTimer=null; }
   const list=document.getElementById('contactList'); list.innerHTML='';
   if(store.contacts.length===0){ list.innerHTML='<div class="contact-empty"><div class="ce-icon">🌐</div><b>暂无联系人</b><span>点上方「新建连接」开始</span></div>'; return; }
   // 按最后联系排序
@@ -2753,7 +2858,7 @@ function renderTopbar(){
   const ta=document.getElementById('inputMsg');
   const ba=document.getElementById('btnAttach');
   const bm=document.getElementById('btnMic');
-  if(!currentId){ document.getElementById('topTitle').textContent='未选择联系人'; document.getElementById('topSub').textContent=''; document.getElementById('topStatus').textContent=''; document.getElementById('topStatus').className='status'; btn.style.display='none'; rc.style.display='none'; ta.disabled=true; if(ba) ba.disabled=true; if(bm) bm.disabled=true; closeAttachMenu(); document.getElementById('messages').innerHTML=emptyHtml(); return; }
+  if(!currentId){ resetIncrementalMessages(); document.getElementById('topTitle').textContent='未选择联系人'; document.getElementById('topSub').textContent=''; document.getElementById('topStatus').textContent=''; document.getElementById('topStatus').className='status'; btn.style.display='none'; rc.style.display='none'; ta.disabled=true; if(ba) ba.disabled=true; if(bm) bm.disabled=true; closeAttachMenu(); document.getElementById('messages').innerHTML=emptyHtml(); return; }
   const c=getContact(currentId); if(!c) return;
   document.getElementById('topTitle').textContent=contactDisplayText(c);
   document.getElementById('topSub').textContent=c.ip||'未知 IP';
@@ -2769,62 +2874,50 @@ function renderMessages(forceScroll){
   // 手动/低频渲染时取消待执行的合并渲染，避免定时器稍后覆盖当前视图
   if(_msgRenderTimer){ clearTimeout(_msgRenderTimer); _msgRenderTimer=null; _msgRenderForce=false; }
   const box=document.getElementById('messages');
-  if(!currentId){ box.innerHTML=emptyHtml(); return; }
-  if(!connections.has(currentId) && !hasMessages(currentId)){ box.innerHTML=notConnHtml(); return; }
+  if(!currentId){ _msgStick=false; resetIncrementalMessages(); box.innerHTML=emptyHtml(); return; }
+  if(!connections.has(currentId) && !hasMessages(currentId)){ _msgStick=false; resetIncrementalMessages(); box.innerHTML=notConnHtml(); return; }
   const arr=store.messages[currentId]||[];
   // v2.13.6：记录渲染前是否接近底部——仅此时（或 forceScroll，如自己发消息/切换联系人）才自动滚到底，
   // 正在上翻查看历史时对方新消息/系统消息到达不拽走视图
   const prevTop = box.scrollTop;
   const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
-  box.innerHTML='';
   const c = getContact(currentId);
   const lastRead = c && c.lastReadTs;
-  let dividerShown = false;
-  for(const m of arr){
-    // 在第一个新消息（对方发来、时间晚于 lastReadTs）前插入分界线
-    if(!dividerShown && lastRead && m.dir==='in' && !m.pending && m.ts > lastRead){
-      const div = document.createElement('div');
-      div.className = 'msg-divider';
-      div.textContent = '── 以下为新消息 ──';
-      box.appendChild(div);
-      dividerShown = true;
-    }
-    const el=document.createElement('div');
-    if(m.dir==='sys'){ el.className='sys'; el.textContent=m.text; }
-    else if(m.file){
-      el.className='msg file '+(m.dir==='out'?'out':'in');
-      el.id='file-'+m.file.fid;
-      renderFileCardInto(el, {fid:m.file.fid, name:m.file.name, size:m.file.size, dir:m.dir, ts:m.ts});
-    }
-    else if(m.image){
-      el.className='msg image '+(m.dir==='out'?'out':'in');
-      el.id='img-'+m.image.iid;
-      renderImageInto(el, {iid:m.image.iid, name:m.image.name, size:m.image.size, dir:m.dir, ts:m.ts});
-    }
-    else if(m.video){
-      el.className='msg video '+(m.dir==='out'?'out':'in');
-      el.id='vid-'+m.video.vid;
-      renderVideoInto(el, {vid:m.video.vid, name:m.video.name, size:m.video.size, dir:m.dir, ts:m.ts});
-    }
-    else if(m.audio){
-      el.className='msg audio '+(m.dir==='out'?'out':'in');
-      el.id='aud-'+m.audio.aid;
-      renderAudioInto(el, {aid:m.audio.aid, name:m.audio.name, size:m.audio.size, dir:m.dir, ts:m.ts});
-    }
-    else{
-      el.className='msg '+(m.dir==='out'?'out':'in');
-      el.dataset.ts=m.ts;
-      if(typeof m.seq==='number') el.dataset.seq = m.seq;
-      const statusTag = m.pending
-        ? '<span class="read-tag pending">⏳ 未发送</span>'
-        : (m.dir==='out'?`<span class="read-tag" data-ts="${escapeHtml(m.ts)}" data-seq="${typeof m.seq==='number'?m.seq:''}"></span>`:'');
-      el.innerHTML=escapeHtml(m.text)+`<div class="t">${fmtTime(m.ts)}${statusTag}</div>`;
-    }
-    box.appendChild(el);
+  // 增量追加：同一联系人、同一消息数组且前缀未变时只追加尾部新消息，避免长聊天每条消息都全量重建
+  const canAppend = _renderedCid===currentId && _renderedArr===arr && _renderedRev===_msgMutationRev &&
+    _renderedCount>0 && arr.length>=_renderedCount && arr[_renderedCount-1]===_renderedLast;
+  if(canAppend && arr.length===_renderedCount){
+    if(forceScroll){ box.scrollTop=box.scrollHeight; _msgStick=true; _msgAutoTop=box.scrollTop; _msgLastScrollHeight=box.scrollHeight; }
+    refreshMessageReadStatus(currentId);
+    return;
   }
+  let state;
+  if(canAppend){
+    state = {dividerShown:_renderedDivider};
+    appendMessageElements(box, arr, _renderedCount, lastRead, state);
+  }else{
+    box.innerHTML='';
+    state = {dividerShown:false};
+    appendMessageElements(box, arr, 0, lastRead, state);
+    _renderedCid=currentId;
+    _renderedArr=arr;
+    _renderedLast=arr[arr.length-1] || null;
+    _renderedRev=_msgMutationRev;
+  }
+  _renderedCount=arr.length;
+  _renderedLast=arr[arr.length-1] || null;
+  _renderedDivider=state.dividerShown;
   // v2.13.6：仅近底部或强制时跟随；否则恢复渲染前的滚动位置（清空 innerHTML 会把 scrollTop 归零）
-  if(forceScroll || nearBottom) box.scrollTop=box.scrollHeight;
-  else box.scrollTop=prevTop;
+  const follow = forceScroll || nearBottom;
+  if(follow){
+    box.scrollTop=box.scrollHeight;
+    _msgStick=true;
+  }else{
+    box.scrollTop=prevTop;
+    _msgStick=false;
+  }
+  _msgAutoTop=box.scrollTop;
+  _msgLastScrollHeight=box.scrollHeight;
   // 刷新已读回执标记
   if(currentId) refreshMessageReadStatus(currentId);
 }
@@ -2966,7 +3059,7 @@ function logoutAccount(){
 function closeAllConnections(){
   cleanupPending();
   const pcs=new Set();
-  channelMap.forEach(i=>{ if(i.pc) pcs.add(i.pc); });
+  channelMap.forEach(i=>{ if(i.pc) pcs.add(i.pc); clearIceGrace(i); });
   revivable.forEach(pc=>pcs.add(pc));
   pcs.forEach(pc=>{ try{ pc.close(); }catch(e){} });
   connections.forEach(conn=>{ for(const [seq,p] of conn.pending) clearTimeout(p.timer); conn.pending.clear(); stopHeartbeat(conn); });
@@ -2978,11 +3071,13 @@ function closeAllConnections(){
   earlyChunksByPc.clear();
   pendingMediaMetaByPc.clear();
   if(_msgRenderTimer){ clearTimeout(_msgRenderTimer); _msgRenderTimer=null; _msgRenderForce=false; }
+  if(_contactRenderTimer){ clearTimeout(_contactRenderTimer); _contactRenderTimer=null; }
   _readRefreshPending.clear();
   fileTransfers.clear(); imageTransfers.clear(); videoTransfers.clear(); audioTransfers.clear(); failedTransfers.clear();
   stopAllAudioPlayers(); revokeAllUrls();
   try{ closeScanner(); }catch(e){} // 释放可能仍在运行的摄像头
   clearConnectWatchdog();
+  resetIncrementalMessages();
   currentId=null;
 }
 async function doLogout(backup){
@@ -3043,9 +3138,18 @@ document.getElementById('fileInput').addEventListener('change', e=>{
         // 先构建新数据（可能触发迁移错误），再断开旧连接并整体替换，避免导入失败时丢失现有会话
         const next=migrateStore({...defaultStore(), ...d});
         flushSave();
+        // 先尝试写入新数据；失败时保持当前会话与 localStorage 不变，避免提示“导入成功”却未持久化
+        const prev=store;
+        store=next;
+        const saved=saveStore();
+        store=prev;
+        if(!saved){
+          toast("导入失败：备份数据过大，无法写入本地存储，请清理浏览器空间后重试");
+          return;
+        }
         closeAllConnections();
         store = next;
-        saveStore(); renderAll(); toast("导入成功");
+        renderAll(); toast("导入成功");
         closeDialog('dlgOnboard'); onboarding=false;
       }catch(err){ toast("导入失败: "+err.message); }
     };
@@ -3101,6 +3205,10 @@ window.addEventListener('popstate', ()=>{
 document.addEventListener('visibilitychange', ()=>{
   if(document.visibilityState === 'hidden'){ flushSave(); return; } // v2.13.6: 切后台/锁屏前落盘防抖中的写入（移动端可能被系统直接回收，beforeunload 不保证触发）
   if(document.visibilityState !== 'visible') return;
+  // 后台恢复后给仍处于 disconnected 的连接重新计时，避免宽限定时器在息屏期间被挂起后瞬间触发
+  for(const inf of channelMap.values()){
+    if(inf.isChat && inf.pc && inf.pc.iceConnectionState==='disconnected' && typeof inf.armIceGrace==='function') inf.armIceGrace();
+  }
   for(const cId of connections.keys()) sendPing(cId);
   for(const cId of revivable.keys()){
     if(!peerBye.has(cId) && !autoReviveTimers.has(cId) && !connections.has(cId)){
@@ -3122,6 +3230,23 @@ window.addEventListener('beforeunload', ()=>{
   if(recReleaseTimer) clearTimeout(recReleaseTimer);
   if(recStream){ try{ recStream.getTracks().forEach(t=>t.stop()); }catch(e){} recStream=null; }
 });
+
+/* 用户主动滚动时更新“是否跟随底部”状态；程序化滚动由 _msgAutoTop 区分 */
+document.getElementById('messages').addEventListener('scroll', ()=>{
+  const box=document.getElementById('messages');
+  if(Math.abs(box.scrollTop - _msgAutoTop) <= 2){ _msgLastScrollHeight=box.scrollHeight; return; }
+  const near = (box.scrollHeight - box.scrollTop - box.clientHeight) < 80;
+  const grew = box.scrollHeight > _msgLastScrollHeight + 4;
+  if(near || (grew && box.scrollTop > _msgAutoTop)){
+    // 用户在底部，或浏览器因图片/视频加载触发滚动锚定（高度增长导致 scrollTop 自动变化）：
+    // 不应把后者误判为用户上翻，否则图片加载后的跟随会失效。
+    if(near) _msgStick=true;
+  }else{
+    _msgStick=false;
+  }
+  _msgAutoTop=box.scrollTop;
+  _msgLastScrollHeight=box.scrollHeight;
+}, {passive:true});
 
 /* 启动 */
 boot();
